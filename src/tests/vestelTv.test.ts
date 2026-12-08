@@ -273,4 +273,97 @@ describe('VestelTvController', () => {
     expect(ctrl.getStatus().volume).toBe(24);
     expect(ctrl.getStatus().volumeSynced).toBe(false);
   });
+
+  it('auto-rediscovers a new TV IP when configured IP becomes unreachable (DHCP change)', async () => {
+    const tmpFile = path.join(
+      os.tmpdir(),
+      `vestel-tv-rediscover-${process.pid}-${Date.now()}.json`
+    );
+    tempFiles.push(tmpFile);
+
+    const calls: string[] = [];
+    const ctrl = new VestelTvController({
+      configFilePath: tmpFile,
+      initialHost: '192.168.1.107',
+      discoverImpl: async () => '192.168.1.100',
+      fetchImpl: async (input) => {
+        const url = String(input);
+        calls.push(url);
+        if (url.startsWith('http://192.168.1.107:')) {
+          throw new Error('EHOSTUNREACH');
+        }
+        if (url.startsWith('http://192.168.1.100:') && url.endsWith('/apps/vr/remote')) {
+          return new Response('', { status: 200 });
+        }
+        return new Response('', { status: 404 });
+      },
+      delayImpl: async () => {}
+    });
+    controllers.push(ctrl);
+
+    const ok = await ctrl.sendKey('OK');
+    expect(ok).toBe(true);
+    expect(ctrl.getStatus().configuredHost).toBe('192.168.1.100');
+    expect(ctrl.getStatus().activeHost).toBe('192.168.1.100');
+    expect(ctrl.getStatus().connected).toBe(true);
+    expect(calls.some((u) => u.startsWith('http://192.168.1.100:'))).toBe(true);
+
+    // Persisted config should now point to the new IP
+    const persisted = JSON.parse(fs.readFileSync(tmpFile, 'utf8')) as { configuredHost?: string };
+    expect(persisted.configuredHost).toBe('192.168.1.100');
+  });
+
+  it('re-probes RenderingControl after an initial failure and syncs physical remote volume changes', async () => {
+    vi.useFakeTimers();
+    let tvOnline = false;
+    let physicalVolume = 35;
+
+    const ctrl = new VestelTvController({
+      initialHost: '192.168.1.100',
+      fetchImpl: async (input, init) => {
+        if (!tvOnline) {
+          throw new Error('ECONNREFUSED');
+        }
+        const url = String(input);
+        if (url === 'http://192.168.1.100:2870/dmr.xml') {
+          return new Response(
+            `<root><device><serviceList><service>
+              <serviceType>urn:schemas-upnp-org:service:RenderingControl:1</serviceType>
+              <controlURL>/RenderingControl/control</controlURL>
+            </service></serviceList></device></root>`,
+            { status: 200 }
+          );
+        }
+        if (url === 'http://192.168.1.100:2870/RenderingControl/control') {
+          const headers = (init?.headers ?? {}) as Record<string, string>;
+          const soapAction = headers.SOAPACTION ?? '';
+          if (soapAction.includes('GetVolume')) {
+            return new Response(`<CurrentVolume>${physicalVolume}</CurrentVolume>`, { status: 200 });
+          }
+          if (soapAction.includes('GetMute')) {
+            return new Response('<CurrentMute>0</CurrentMute>', { status: 200 });
+          }
+        }
+        return new Response('', { status: 404 });
+      },
+      delayImpl: async () => {}
+    });
+    controllers.push(ctrl);
+
+    // Initial sync fails while TV is off
+    expect(await ctrl.syncVolume()).toBe(false);
+    expect(ctrl.getStatus().volumeSynced).toBe(false);
+
+    // TV turns on; after probe cooldown expires, syncVolume recovers and reads physical volume
+    tvOnline = true;
+    vi.advanceTimersByTime(16_000);
+    expect(await ctrl.syncVolume()).toBe(true);
+    expect(ctrl.getStatus().volume).toBe(35);
+    expect(ctrl.getStatus().volumeSynced).toBe(true);
+
+    // User changes volume with physical remote -> next poll picks it up immediately
+    physicalVolume = 62;
+    expect(await ctrl.syncVolume()).toBe(true);
+    expect(ctrl.getStatus().volume).toBe(62);
+  });
 });

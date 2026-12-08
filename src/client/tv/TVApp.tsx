@@ -156,8 +156,15 @@ export function TVApp() {
       }
       lastOpenedUrlRef.current = { url, at: now };
       setBlockedPopupUrl(null);
-      const win = window.open(url, '_blank', 'noopener,noreferrer');
+      // Do not pass 'noopener' in windowFeatures because browsers per spec always return null
+      // even when the tab opens successfully, which caused false "popup blocked" warnings.
+      const win = window.open(url, '_blank');
       if (win) {
+        try {
+          win.opener = null;
+        } catch {
+          // ignore
+        }
         showToast(`${label} açıldı`);
         try {
           win.focus();

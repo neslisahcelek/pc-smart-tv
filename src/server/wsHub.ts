@@ -190,6 +190,7 @@ export class WsHub {
   private readonly persistLayoutPath: string | null;
   private readonly progressFilePath: string;
   private readonly heartbeatInterval: NodeJS.Timeout;
+  private readonly vestelVolumePollInterval: NodeJS.Timeout | null = null;
   private readonly systemAudio: SystemAudioController;
   private lastWakeDisplayAt = 0;
   private readonly desktopLauncher: DesktopLauncher;
@@ -292,6 +293,19 @@ export class WsHub {
         }
       });
     this.state.vestelTv = this.vestelTv.getStatus();
+
+    if (process.env.VITEST !== 'true') {
+      if (this.vestelTv.getStatus().activeHost) {
+        void this.vestelTv.syncVolume();
+      }
+      // Poll TV UPnP volume every 3s while a remote is open so physical remote changes stay in sync
+      this.vestelVolumePollInterval = setInterval(() => {
+        if (this.remoteClients.size > 0 && this.vestelTv.getStatus().activeHost) {
+          void this.vestelTv.syncVolume();
+        }
+      }, 3000);
+      this.vestelVolumePollInterval.unref?.();
+    }
 
     this.wss = new WebSocketServer({
       server,
@@ -1260,6 +1274,9 @@ export class WsHub {
 
   public close(): Promise<void> {
     clearInterval(this.heartbeatInterval);
+    if (this.vestelVolumePollInterval) {
+      clearInterval(this.vestelVolumePollInterval);
+    }
     this.systemAudio.close();
     this.vestelTv.close();
     return new Promise((resolve) => {

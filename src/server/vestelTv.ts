@@ -12,12 +12,14 @@ import type {
 import { detectLanIpv4Addresses, isPrivateLanIp } from './config.js';
 
 export const VESTEL_DIAL_PORT = 56789;
-export const VESTEL_DIAL_PORTS = [56789, 56790, 56791] as const;
+export const VESTEL_DIAL_PORTS = [56789, 56790, 56791, 56792] as const;
 export const VESTEL_RAW_TCP_PORT = 4660;
 const SSDP_MULTICAST_ADDR = '239.255.255.250';
 const SSDP_PORT = 1900;
 const REQUEST_TIMEOUT_MS = 2500;
 const DEFAULT_KEEP_AWAKE_MINUTES = 45;
+const RENDERING_CONTROL_REPROBE_COOLDOWN_MS = 15_000;
+const AUTO_REDISCOVER_COOLDOWN_MS = 60_000;
 
 /**
  * Standard Vestel MB-series SmartCenter / RC5+1000 virtual remote key codes.
@@ -107,9 +109,11 @@ const UPNP_RENDERING_SERVICE = 'urn:schemas-upnp-org:service:RenderingControl:1'
 const UPNP_DESC_PATHS = [
   { port: 2870, path: '/dmr.xml' },
   { port: 56789, path: '/dd.xml' },
+  { port: 56792, path: '/dd.xml' },
   { port: 49152, path: '/description.xml' }
 ] as const;
 const UPNP_CONTROL_CANDIDATES = [
+  { port: 2870, path: '/RenderingControl/control' },
   { port: 2870, path: '/upnp/control/RenderingControl' },
   { port: 56789, path: '/upnp/control/RenderingControl' },
   { port: 56789, path: '/upnp/control/RenderingControl1' },
@@ -256,7 +260,11 @@ export class VestelTvController {
   private tvMuted = false;
   private tvVolumeSynced = false;
   private renderingControlUrl: string | null = null;
-  private renderingControlProbed = false;
+  private lastRenderingControlProbeAt = 0;
+  private renderingControlProbeInFlight: Promise<string | null> | null = null;
+  private dialPortProbeInFlight = false;
+  private lastSetVolumeAt = 0;
+  private lastAutoRediscoverAt = 0;
   private volumeOpSeq = 0;
 
   constructor(options: VestelTvControllerOptions = {}) {
@@ -435,7 +443,7 @@ export class VestelTvController {
         this.detectedPort = null;
         this.connected = false;
         this.renderingControlUrl = null;
-        this.renderingControlProbed = false;
+        this.lastRenderingControlProbeAt = 0;
         this.tvVolumeSynced = false;
       } else if (!isSafeLocalTvHost(update.host)) {
         this.lastError = 'Geçersiz TV IP adresi. Yalnızca yerel ağ (192.168.x.x / 10.x.x.x / .local) adresleri kabul edilir.';
@@ -447,7 +455,7 @@ export class VestelTvController {
         this.detectedPort = null;
         this.lastError = null;
         this.renderingControlUrl = null;
-        this.renderingControlProbed = false;
+        this.lastRenderingControlProbeAt = 0;
         this.tvVolumeSynced = false;
       }
     }
@@ -521,10 +529,22 @@ export class VestelTvController {
         : await this.runSsdpDiscovery();
 
       if (found && isSafeLocalTvHost(found)) {
+        const hostChanged = this.configuredHost !== found;
         this.discoveredHost = found;
+        // Update configuredHost so a stale DHCP IP no longer overrides the newly discovered TV
+        this.configuredHost = found;
+        if (hostChanged) {
+          this.renderingControlUrl = null;
+          this.lastRenderingControlProbeAt = 0;
+          this.tvVolumeSynced = false;
+        }
         this.connected = true;
         this.lastError = null;
+        this.savePersistedConfig();
         this.syncKeepAwakeTimer();
+        if (process.env.VITEST !== 'true') {
+          void this.syncVolume();
+        }
         return found;
       }
 
@@ -729,11 +749,25 @@ export class VestelTvController {
           signal: AbortSignal.timeout(1200)
         });
         if (res.ok) {
+          // Vestel MB-series exposes the actual DIAL /apps/ port in the Application-URL header
+          let appsPort: number = port;
+          const appUrlHeader = res.headers?.get?.('application-url');
+          if (appUrlHeader) {
+            try {
+              const parsedAppUrl = new URL(appUrlHeader);
+              const parsedPort = Number(parsedAppUrl.port);
+              if (Number.isInteger(parsedPort) && parsedPort > 0 && parsedPort <= 65535) {
+                appsPort = parsedPort;
+              }
+            } catch {
+              // Ignore invalid Application-URL header
+            }
+          }
           const xml = await res.text();
           if (VESTEL_BRAND_HINT_REGEX.test(xml)) {
-            return { isVestel: true, respondsOnDialPort: true, variant: null, port };
+            return { isVestel: true, respondsOnDialPort: true, variant: null, port: appsPort };
           }
-          return { isVestel: false, respondsOnDialPort: true, variant: null, port };
+          return { isVestel: false, respondsOnDialPort: true, variant: null, port: appsPort };
         }
       } catch {
         // Ignore probe error and try direct app endpoints
@@ -865,7 +899,7 @@ export class VestelTvController {
   }
 
   private async probeRenderingControl(host: string): Promise<string | null> {
-    this.renderingControlProbed = true;
+    this.lastRenderingControlProbeAt = Date.now();
     if (!isSafeLocalTvHost(host)) return null;
 
     for (const desc of UPNP_DESC_PATHS) {
@@ -918,17 +952,80 @@ export class VestelTvController {
     return null;
   }
 
-  public async syncVolume(): Promise<boolean> {
+  private async getOrProbeRenderingControlUrl(
+    host: string,
+    forceReprobe = false
+  ): Promise<string | null> {
+    if (this.renderingControlUrl) {
+      return this.renderingControlUrl;
+    }
+    if (this.renderingControlProbeInFlight) {
+      return this.renderingControlProbeInFlight;
+    }
+    if (
+      !forceReprobe &&
+      this.lastRenderingControlProbeAt > 0 &&
+      Date.now() - this.lastRenderingControlProbeAt < RENDERING_CONTROL_REPROBE_COOLDOWN_MS
+    ) {
+      return null;
+    }
+    const promise = this.probeRenderingControl(host).finally(() => {
+      if (this.renderingControlProbeInFlight === promise) {
+        this.renderingControlProbeInFlight = null;
+      }
+    });
+    this.renderingControlProbeInFlight = promise;
+    return promise;
+  }
+
+  private async tryAutoRediscover(failedHost: string): Promise<string | null> {
+    if (!this.discoverImpl && process.env.VITEST === 'true') {
+      return null;
+    }
+    const now = Date.now();
+    if (
+      this.lastAutoRediscoverAt > 0 &&
+      now - this.lastAutoRediscoverAt < AUTO_REDISCOVER_COOLDOWN_MS
+    ) {
+      return null;
+    }
+    this.lastAutoRediscoverAt = now;
+    const found = await this.discover();
+    if (found && found !== failedHost && isSafeLocalTvHost(found)) {
+      return found;
+    }
+    return null;
+  }
+
+  public async syncVolume(options?: { forceReprobe?: boolean }): Promise<boolean> {
     const targetHost = this.configuredHost ?? this.discoveredHost;
     if (!targetHost || !isSafeLocalTvHost(targetHost)) return false;
 
-    const ctrlUrl = this.renderingControlProbed
-      ? this.renderingControlUrl
-      : await this.probeRenderingControl(targetHost);
+    // Avoid overwriting an active slider drag with an older GetVolume response
+    if (!options?.forceReprobe && Date.now() - this.lastSetVolumeAt < 1200) {
+      return false;
+    }
+
+    const startSeq = this.volumeOpSeq;
+    const ctrlUrl = await this.getOrProbeRenderingControlUrl(targetHost, options?.forceReprobe);
     if (!ctrlUrl) return false;
 
     const volXml = await this.sendUpnpSoap(ctrlUrl, 'GetVolume', buildUpnpGetVolumeBody(), 1200);
-    if (!volXml) return false;
+    if (!volXml) {
+      // Cached control URL stopped responding (TV rebooted / IP changed); allow re-probe later
+      this.renderingControlUrl = null;
+      return false;
+    }
+
+    if (this.volumeOpSeq !== startSeq) {
+      return true;
+    }
+
+    const prevVolume = this.tvVolume;
+    const prevMuted = this.tvMuted;
+    const prevSynced = this.tvVolumeSynced;
+    const prevConnected = this.connected;
+
     const vol = parseUpnpCurrentVolume(volXml);
     if (vol !== null) {
       this.tvVolume = vol;
@@ -936,7 +1033,7 @@ export class VestelTvController {
     }
 
     const muteXml = await this.sendUpnpSoap(ctrlUrl, 'GetMute', buildUpnpGetMuteBody(), 1000);
-    if (muteXml) {
+    if (muteXml && this.volumeOpSeq === startSeq) {
       const muteState = parseUpnpCurrentMute(muteXml);
       if (muteState !== null) {
         this.tvMuted = muteState;
@@ -944,17 +1041,49 @@ export class VestelTvController {
     }
 
     this.connected = true;
-    this.emitChange();
+    if (this.lastError && this.tvVolumeSynced) {
+      this.lastError = null;
+    }
+
+    if (!this.detectedPort && !this.dialPortProbeInFlight && process.env.VITEST !== 'true') {
+      this.dialPortProbeInFlight = true;
+      void this.probeVestelHost(targetHost)
+        .then((probe) => {
+          if (probe.port && !this.detectedPort) {
+            this.detectedPort = probe.port;
+          }
+          if (probe.variant && !this.detectedVariant) {
+            this.detectedVariant = probe.variant;
+          }
+        })
+        .finally(() => {
+          this.dialPortProbeInFlight = false;
+        });
+    }
+
+    if (prevVolume !== this.tvVolume) {
+      this.savePersistedConfig();
+    }
+
+    if (
+      prevVolume !== this.tvVolume ||
+      prevMuted !== this.tvMuted ||
+      prevSynced !== this.tvVolumeSynced ||
+      !prevConnected
+    ) {
+      this.emitChange();
+    }
     return true;
   }
 
-  public async setVolume(desiredVolume: number): Promise<boolean> {
+  public async setVolume(desiredVolume: number, allowRediscover = true): Promise<boolean> {
     const targetHost = await this.resolveTargetHost();
     if (!targetHost) return false;
 
     const target = clampInteger(desiredVolume, 0, 100);
     const seq = ++this.volumeOpSeq;
     const prevVolume = this.tvVolume;
+    this.lastSetVolumeAt = Date.now();
 
     this.tvVolume = target;
     if (target > 0) {
@@ -962,9 +1091,7 @@ export class VestelTvController {
     }
     this.emitChange();
 
-    const ctrlUrl = this.renderingControlProbed
-      ? this.renderingControlUrl
-      : await this.probeRenderingControl(targetHost);
+    const ctrlUrl = await this.getOrProbeRenderingControlUrl(targetHost);
     if (seq !== this.volumeOpSeq) return true;
 
     if (ctrlUrl) {
@@ -983,6 +1110,8 @@ export class VestelTvController {
         this.emitChange();
         return true;
       }
+      // Cached control URL failed; clear it so next call can re-probe
+      this.renderingControlUrl = null;
     }
 
     // Fallback: TV does not expose UPnP SetVolume, so step via RC5 VOL_UP / VOL_DOWN
@@ -997,6 +1126,12 @@ export class VestelTvController {
       const ok = await this.sendKeyCode(targetHost, stepCode);
       if (!ok) {
         if (!anySent) {
+          if (allowRediscover) {
+            const newHost = await this.tryAutoRediscover(targetHost);
+            if (newHost) {
+              return this.setVolume(target, false);
+            }
+          }
           this.connected = false;
           this.lastError = `TV (${targetHost}) komutlara yanıt vermedi. TV açık mı ve "Sanal Kumanda" etkin mi?`;
           this.emitChange();
@@ -1018,10 +1153,18 @@ export class VestelTvController {
     const code = VESTEL_KEY_CODE_MAP[key];
     if (!code) return false;
 
-    const targetHost = await this.resolveTargetHost();
+    let targetHost = await this.resolveTargetHost();
     if (!targetHost) return false;
 
-    const ok = await this.sendKeyCode(targetHost, code);
+    let ok = await this.sendKeyCode(targetHost, code);
+    if (!ok) {
+      const rediscovered = await this.tryAutoRediscover(targetHost);
+      if (rediscovered) {
+        targetHost = rediscovered;
+        ok = await this.sendKeyCode(targetHost, code);
+      }
+    }
+
     if (ok) {
       if (key === 'VOL_UP') {
         this.tvVolume = clampInteger(this.tvVolume + 1, 0, 100);
@@ -1034,8 +1177,13 @@ export class VestelTvController {
         this.tvMuted = !this.tvMuted;
       }
       this.emitChange();
-      if ((key === 'VOL_UP' || key === 'VOL_DOWN' || key === 'MUTE') && this.renderingControlUrl) {
-        void this.syncVolume();
+      if (
+        (key === 'VOL_UP' || key === 'VOL_DOWN' || key === 'MUTE') &&
+        (this.renderingControlUrl || process.env.VITEST !== 'true')
+      ) {
+        void this.delayImpl(200).then(() =>
+          this.syncVolume({ forceReprobe: !this.renderingControlUrl })
+        );
       }
       return true;
     }
